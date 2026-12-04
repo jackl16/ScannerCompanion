@@ -45,6 +45,13 @@ TOKEN_REFRESH_INTERVAL_SECONDS = 30 * 60  # refresh well before Supabase's ~1hr 
 STAFF_CODE_PATTERN = re.compile(r"^S\d{5}$")
 PHOTO_HIDDEN_STATUSES = {"withdrawn", "inactive"}
 
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Sat"]
+
+def _norm_day(value):
+    """'Monday' / 'mon' / 'MON ' -> 'Mon'; anything unrecognised -> None."""
+    d = str(value or "").strip()[:3].title()
+    return d if d in DAY_NAMES else None
+
 # Substrings that show up in exceptions caused by *connectivity* problems
 # (no internet, DNS hiccup, request timeout, etc.) as opposed to a genuine
 # application error. Used to decide whether a failed scan should be queued
@@ -112,6 +119,7 @@ class ScannerDB:
 
         self._students_cache = []
         self._students_cache_time = 0
+        self._students_refreshing = False
         self._cache_ttl_seconds = 60  # refresh student list at most once a minute
 
         scanner_cfg = config.get("scanner", {})
@@ -132,6 +140,11 @@ class ScannerDB:
         self.log_terminal = bool(appearance_cfg.get("log_terminal", False))
 
         self.camera_index = int(config.get("camera", {}).get("index", 0))
+        self.camera_zoom = float(config.get("camera", {}).get("zoom", 1.0))
+        self.camera_width = int(config.get("camera", {}).get("width", 1920))
+        self.camera_height = int(config.get("camera", {}).get("height", 1080))
+        self.camera_fps = int(config.get("camera", {}).get("fps", 15))
+
 
         self._last_scan_id = None
         self._last_scan_time = 0
@@ -333,6 +346,19 @@ class ScannerDB:
         config.setdefault("camera", {})["index"] = int(index)
         save_config(config)
         self.camera_index = int(index)
+        
+    def save_camera_zoom(self, zoom: float) -> None:
+        config = load_config()
+        config.setdefault("camera", {})["zoom"] = float(zoom)
+        save_config(config)
+        self.camera_zoom = float(zoom)
+
+    def save_camera_settings(self, width: int, height: int, fps: int) -> None:
+        config = load_config()
+        cam = config.setdefault("camera", {})
+        cam["width"], cam["height"], cam["fps"] = int(width), int(height), int(fps)
+        save_config(config)
+        self.camera_width, self.camera_height, self.camera_fps = int(width), int(height), int(fps)
 
     # --- features ----
     def unlock_photo_feature(self) -> None:
@@ -397,6 +423,35 @@ class ScannerDB:
             student = self.find_student(code)
         return student
 
+
+    def get_students_fast(self):
+        """Cached list right away, even if it's older than the TTL; an old cache is refreshed on a
+        background thread so a scan never waits on the network. Only the very first load blocks."""
+        if not self._students_cache:
+            return self.get_students()
+        if (time.monotonic() - self._students_cache_time > self._cache_ttl_seconds
+                and not self._students_refreshing):
+            self._students_refreshing = True
+            threading.Thread(target=self._refresh_students_bg, daemon=True).start()
+        return self._students_cache
+
+    def _refresh_students_bg(self):
+        try:
+            resp = (self.client.table("students").select("*")
+                    .eq("center_id", self.center_id).execute())
+            self._students_cache = resp.data
+            self._students_cache_time = time.monotonic()
+        except Exception:
+            pass                     # keep serving the old list; the next scan tries again
+        finally:
+            self._students_refreshing = False
+
+    def find_student_quick(self, code: str) -> dict | None:
+        for s in self.get_students_fast():
+            if str(s.get("barcode_code", "")).strip() == code:
+                return s
+        return None
+
     @staticmethod
     def is_withdrawn(student: dict) -> bool:
         """True for students the photo app should ignore (withdrawn or inactive)."""
@@ -427,6 +482,36 @@ class ScannerDB:
         results.sort(key=lambda s: (str(s.get("first_name", "")).lower(),
                                     str(s.get("last_name", "")).lower()))
         return results[:limit]
+
+    def get_schedule_days(self) -> dict:
+        """{str(s_id): {'Mon', 'Wed', ...}} from student_schedule, cached like the student list."""
+        now = time.monotonic()
+        cache = getattr(self, "_sched_cache", None)
+        if cache is not None and now - self._sched_cache_time <= self._cache_ttl_seconds:
+            return cache
+
+        out, start, page = {}, 0, 1000       # Supabase returns max 1000 rows per request
+        while True:
+            rows = (
+                self.client.table("student_schedule")
+                .select("s_id, day_of_week","makeup_date")
+                # .eq("center_id", self.center_id)   # uncomment if student_schedule has this column
+                .order("s_id").order("day_of_week")
+                .range(start, start + page - 1)
+                .execute().data
+            )
+            for r in rows:
+                if r.get("makeup_date") is not None and r.get("makeup_date") != "":
+                    continue
+                d = _norm_day(r.get("day_of_week"))
+                if d:
+                    out.setdefault(str(r["s_id"]), set()).add(d)
+            if len(rows) < page:
+                break
+            start += page
+
+        self._sched_cache, self._sched_cache_time = out, now
+        return out        
     # --- attendance ---
 
     def get_today_attendance(self, s_id: int, day: str | None = None) -> dict | None:

@@ -332,10 +332,14 @@ class ScannerApp(ctk.CTk):
         set_log_style(self.db.log_pills, self.db.log_terminal)
 
         self.photo_mode_var = tk.BooleanVar(value=self.db.photo_mode)
+        self._photo_log_h = 150
         self._photo_toggle_added = False
         self._photo_busy = False
         self.photo_worker = None
-
+        self.camera_stream = None
+        
+        self._drive_connecting = False
+        self._merging = False
 
         self.scan_queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -830,11 +834,39 @@ class ScannerApp(ctk.CTk):
                 elif kind == "photo_uploaded":
                     if self._widget_alive("photo_browser"):
                         self.photo_browser.on_uploaded(port, payload)
+                    from photo_capture import Toast
+                    Toast(self, f"Uploaded ✓  {payload}")
+                elif kind == "drive_ready":
+                    self._on_drive_ready(payload)
+                elif kind == "drive_failed":
+                    self._drive_connecting = False
+                    log.warning("Drive connect failed: %s", payload)
+                    self._log(f"Couldn't connect to Google Drive: {payload}")
                 elif kind == "test_result":
                     self._testing = False
                     if self._widget_alive("status_label"):
                         self.status_label.config(text="Waiting for scan...", fg=COLORS["text_muted"])
                     self.after(50, lambda t=payload: messagebox.showinfo("Connection test", t))
+                elif kind == "merge_progress":
+                    if self._widget_alive("status_label"):
+                        self.status_label.config(text=payload, fg=COLORS["text_muted"])
+                elif kind == "merge_done":
+                    self._merging = False
+                    msg = (f"Migrated/tidied {payload['students']} student(s): "
+                            f"{payload['root_moved']} folder(s) moved between regular/EL roots, "
+                            f"{payload['moved']} photo(s) moved, and "
+                            f"{payload['folders_removed']} empty folder(s) removed.")
+                    if payload["folders_kept"]:
+                        msg += f"\n{payload['folders_kept']} folder(s) were kept because they hold something other than photos."
+                    if payload["failed"]:
+                        msg += f"\n{payload['failed']} problem(s): run it again and it will pick up where it stopped."
+                    self._log("🗂 " + msg.replace("\n", " "))
+                    self.after(50, lambda m=msg: messagebox.showinfo("Tidy Photo Folders", m))
+                    if self._widget_alive("photo_browser"):
+                        self.photo_browser.refresh()
+                elif kind == "merge_failed":
+                    self._merging = False
+                    self.after(50, lambda m=payload: messagebox.showerror("Tidy Photo Folders", f"Stopped:\n{m}"))
         except queue.Empty:
             pass
         finally:
@@ -851,6 +883,9 @@ class ScannerApp(ctk.CTk):
         try:
             self._retry_pending_photos()
             self._update_pending_label()
+            s = self.camera_stream
+            if s and not self._photo_busy and time.monotonic() - s.last_used > 120:
+                self._release_camera()      # don't decode 1080p all day on a weak laptop
         except Exception:
             log.exception("Periodic sync error")
         finally:
@@ -923,24 +958,36 @@ class ScannerApp(ctk.CTk):
             command=self._on_photo_mode_toggled,
         )
         self.settings_menu.add_command(label="Choose Camera...", command=self._choose_camera)
+        self.settings_menu.add_command(label="Camera Test...", command=self._open_camera_lab)
         self.settings_menu.add_command(label="Photo Alert Days...", command=self._configure_stale_days)
+        self.settings_menu.add_command(label="Tidy Photo Folders...", command=self._tidy_photo_folders)
         self.settings_menu.add_command(label="Disconnect Google Drive...", command=self._disconnect_google)
         self._photo_toggle_added = True
 
     def _on_photo_mode_toggled(self):
         enabled = self.photo_mode_var.get()
         if enabled:
-            if not messagebox.askyesno(
+            ok = messagebox.askyesno(
                 "Photo Capture Mode",
                 "While this is on, scans will NOT check students in or out.\n"
-                "They will only open the camera for that student.\n\nTurn it on?"
-            ) or not self._ensure_photo_backend():
+                "They will only open the camera for that student.\n\nTurn it on?")
+            if ok and self.photo_worker is None:
+                from photo_capture import has_saved_login
+                if has_saved_login():
+                    self._connect_drive_bg()          # no freeze
+                else:
+                    ok = self._ensure_photo_backend() # first-time sign-in, needs the browser
+            if not ok:
+                self._release_camera()
                 self.photo_mode_var.set(False)
                 enabled = False
         self.db.save_photo_mode(enabled)
+        self._release_camera()
         self._refresh_mode_indicator()
         self._log("📷 Photo mode ON - scans find students for photos, no check-in/out" if enabled
                   else "Photo mode OFF - scans check students in/out")
+        if enabled:
+            self.after(200, self._get_camera)
 
     def _widget_alive(self, name):
         w = getattr(self, name, None)
@@ -953,19 +1000,26 @@ class ScannerApp(ctk.CTk):
             self.mode_label.config(text="📷 PHOTO MODE (no check-in)", fg=COLORS["warning"])
             self.hero.pack_forget()
             self._ensure_photo_widgets()
-            self.photo_search_frame.pack(fill="x", padx=20, pady=(12, 0), before=self.log_frame)
             self.photo_browser.pack(fill="both", expand=True, padx=20, pady=(8, 0), before=self.log_frame)
-            self.log_frame.pack(fill="both", expand=False, padx=20, pady=(8, 12))
-            self.log_list.configure(height=130)
+            self._ensure_log_handle()
+            self._connect_drive_bg()
+            self.after(300, self.photo_browser.refresh_if_stale)
+            self.log_frame.pack(fill="x", expand=False, padx=20, pady=(0, 12))
+            self.log_frame.pack_propagate(False)
+            self.log_frame.configure(height=self._photo_log_h)
             self.resizable(True, True)
-            self.minsize(760, 640)
-            self.geometry("900x760")
+            self.minsize(960, 640)
+            w = min(1180, self.winfo_screenwidth() - 80)
+            h = min(800, self.winfo_screenheight() - 120)
+            self.geometry(f"{w}x{h}")
         else:
             self.mode_label.config(text="")
-            for name in ("photo_search_frame", "photo_browser"):
-                if self._widget_alive(name):
-                    getattr(self, name).pack_forget()
+            if self._widget_alive("photo_browser"):
+                self.photo_browser.pack_forget()
+            if self._widget_alive("log_handle"):
+                self.log_handle.pack_forget()
             self.hero.pack(fill="x", padx=20, pady=(16, 8), before=self.info_row)
+            self.log_frame.pack_propagate(True)            
             self.log_frame.pack(fill="both", expand=True, padx=20, pady=(8, 16))
             self.log_list.configure(height=220)
             self.minsize(1, 1)
@@ -973,10 +1027,50 @@ class ScannerApp(ctk.CTk):
             self.geometry(NORMAL_SIZE)
 
     def _ensure_photo_widgets(self):
-        if not self._widget_alive("photo_search_frame"):
-            self._build_photo_search_bar()
         if not self._widget_alive("photo_browser"):
             self._build_photo_browser()
+
+    def _ensure_log_handle(self):
+        """Thin grip between the photo browser and the scan log; drag up/down to resize the log."""
+        if not self._widget_alive("log_handle"):
+            h = tk.Frame(self, height=12, bg=COLORS["bg"], cursor="sb_v_double_arrow")
+            grip = tk.Frame(h, height=3, width=64, bg="#52525b", cursor="sb_v_double_arrow")
+            grip.place(relx=0.5, rely=0.5, anchor="center")
+            for w in (h, grip):
+                w.bind("<ButtonPress-1>", self._log_drag_start)
+                w.bind("<B1-Motion>", self._log_drag_move)
+                w.bind("<ButtonRelease-1>", self._log_drag_end)
+            self.log_handle = h
+        self.log_handle.pack(fill="x", padx=20, before=self.log_frame)
+
+    def _log_drag_start(self, e):
+        self._drag_y0 = e.y_root
+        self._drag_h0 = self._photo_log_h
+        self._drag_handle_y = self.log_handle.winfo_y()
+        self._drag_new_h = self._photo_log_h
+        self._drag_line = tk.Frame(self, height=3, bg=COLORS["primary"])
+        self._drag_line.place(x=20, y=self._drag_handle_y + 4,
+                              width=self.winfo_width() - 40)
+        self._drag_line.lift()
+
+    def _log_drag_move(self, e):
+        line = getattr(self, "_drag_line", None)
+        if line is None:
+            return
+        room = self.winfo_height() - 400                      # keep the browser usable
+        new = self._drag_h0 + (self._drag_y0 - e.y_root)      # drag up = taller log
+        self._drag_new_h = int(max(80, min(room, new)))
+        # only the ghost line moves while dragging, which is cheap
+        line.place_configure(y=self._drag_handle_y + 4 + (self._drag_h0 - self._drag_new_h))
+
+    def _log_drag_end(self, e):
+        line = getattr(self, "_drag_line", None)
+        if line is None:
+            return
+        line.destroy()
+        self._drag_line = None
+        self._photo_log_h = self._drag_new_h
+        self.log_frame.configure(height=self._photo_log_h)    # one real resize on release
 
     def _build_photo_browser(self):
         from photo_capture import PhotoBrowser
@@ -985,22 +1079,61 @@ class ScannerApp(ctk.CTk):
             get_store=lambda: self.photo_worker.store if self._ensure_photo_backend() else None,
             get_visible_students=self._visible_photo_students,
             thresholds=(self.db.stale_warn_days, self.db.stale_bad_days),
+            on_take_photo=self._take_photo_for,
         )
 
     def _visible_photo_students(self) -> dict:
-        """s_id -> display label, for active students only (withdrawn are never listed)."""
+        """s_id -> (name, barcode, set of days, subjects, is_el), active students only."""
+        from photo_capture import student_subjects
+        schedule = self.db.get_schedule_days()
         out = {}
         for s in self.db.get_students():
             if self.db.is_withdrawn(s):
                 continue
-            out[str(s["s_id"])] = (f"{s.get('first_name', '')} {s.get('last_name', '')} "
-                                   f"({s.get('barcode_code', '')})")
+            sid = str(s["s_id"])
+            name = f"{s.get('first_name', '')} {s.get('last_name', '')}".strip()   
+            # Check if EL field has a value (M, R, MR, etc.) and is not empty/null
+            el_val = s.get("el")
+            is_el = bool(el_val and str(el_val).strip() not in ("", "None", "NULL")) 
+            out[sid] = (name, str(s.get("barcode_code", "")), schedule.get(sid, set()), set(student_subjects(s)),is_el)
         return out
+
+
+    def _connect_drive_bg(self):
+        """Connects to Drive on a background thread so turning photo mode on never freezes the window.
+        Only when a saved login exists; the first-time sign-in needs the browser and dialogs."""
+        if self.photo_worker is not None or self._drive_connecting:
+            return
+        from photo_capture import has_saved_login
+        if not has_saved_login():
+            return
+        self._drive_connecting = True
+
+        def work():
+            try:
+                from photo_capture import DriveStore
+                self.scan_queue.put(("drive_ready", "", DriveStore()))
+            except Exception as e:
+                self.scan_queue.put(("drive_failed", "", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_drive_ready(self, store):
+        self._drive_connecting = False
+        if self.photo_worker is None:
+            from photo_capture import UploadWorker
+            self.photo_worker = UploadWorker(
+                store, on_uploaded=lambda sid, subj: self.scan_queue.put(("photo_uploaded", sid, subj)))
+            self._retry_pending_photos(force=True)
+        if self._widget_alive("photo_browser"):
+            self.photo_browser.refresh_if_stale()
 
     def _ensure_photo_backend(self) -> bool:
         """Connects to Google Drive the first time it's needed (may open a browser to sign in)."""
         if self.photo_worker is not None:
             return True
+        if self._drive_connecting:
+            return False
         try:
             from photo_capture import DriveStore, UploadWorker, has_saved_login
             if not has_saved_login():
@@ -1031,7 +1164,7 @@ class ScannerApp(ctk.CTk):
             return
 
         try:
-            student = self.db.find_student_fresh(code)
+            student = self.db.find_student_quick(code) or self.db.find_student_fresh(code)
         except Exception as e:
             self._play_feedback_sound(is_success=False)
             self.status_label.config(text=f"Lookup failed: {e}", fg=COLORS["error"])
@@ -1046,6 +1179,14 @@ class ScannerApp(ctk.CTk):
 
         self._start_photo_for_student(student)
 
+    def _take_photo_for(self, sid):
+        """Called by the photo browser's right-click menu."""
+        for s in self.db.get_students_fast():
+            if str(s.get("s_id")) == str(sid):
+                self._start_photo_for_student(s)   # handles busy, inactive/withdrawn, no subjects
+                return
+        self.status_label.config(text="Student not found.", fg=COLORS["error"])
+
     def _start_photo_for_student(self, student: dict):
         """Shared by scans, typed barcodes and name search: opens the camera for each subject."""
         if self._photo_busy:
@@ -1057,10 +1198,14 @@ class ScannerApp(ctk.CTk):
             self.status_label.config(text=msg, fg=COLORS["error"])
             self._log(msg)
             return
+        if self._drive_connecting:
+            self.status_label.config(text="Still connecting to Google Drive...", fg=COLORS["warning"])
+            return
         if not self._ensure_photo_backend():
             return
 
-        from photo_capture import PhotoDialog, student_photo_info
+        t_start = time.monotonic()
+        from photo_capture import PhotoDialog, folder_tags, student_photo_info
 
         try:
             info = student_photo_info(student)
@@ -1079,42 +1224,64 @@ class ScannerApp(ctk.CTk):
             return
 
         self._play_feedback_sound(is_success=True)
-        self.status_label.config(text=f"Found: {label} ({' + '.join(subjects)})", fg=COLORS["success"])
+        steps = list(info["steps"])
+        total = len(steps)
         self._photo_busy = True
-        total = len(subjects)
+        self.status_label.config(text=f"Found: {label} ({' + '.join(subjects)})", fg=COLORS["success"])
 
-
-        def next_subject():
-            if not subjects:
+        def next_step():
+            if not steps:
                 self._photo_busy = False
                 self.status_label.config(text="Waiting for scan...", fg=COLORS["text_muted"])
-                if hasattr(self, "photo_search_entry") and self.photo_search_entry.winfo_exists():
-                    self.photo_search_entry.focus_set()
                 return
-            subject = subjects.pop(0)
+            folder, multi = steps.pop(0)
+            taken = 0
 
-            def done(jpeg):
-                if jpeg:
-                    self.photo_worker.submit(info["id"], info["last"], info["first"], subject, jpeg, info["barcode"])
-                    self._log(f"📷 {label}: {subject} photo captured, uploading")
-                else:
-                    self._log(f"{label}: {subject} photo skipped")
-                next_subject()
+            def open_dialog():
+                def done(jpeg, again=False):
+                    nonlocal taken
+                    s = self.camera_stream
+                    if not jpeg and s is not None and s.state == "failed":
+                        steps.clear()                    # no camera: don't ask for the other photos
+                        self._release_camera()
+                        messagebox.showerror("Camera", "Camera not found. Check the cable, or pick another "
+                                                       "under Settings > Choose Camera.")
+                        next_step()                      # steps is empty, so this just resets the status
+                        return
+                    if jpeg:
+                        taken += 1
+                        self.photo_worker.submit(info["id"], info["last"], info["first"],
+                                                 folder, jpeg, info["barcode"], is_el=info["is_el"])
+                        self._log(f"📷 {label}: {folder} photo {taken} captured, uploading")
+                    else:
+                        self._log(f"{label}: {folder} skipped")
+                    if jpeg and again:
+                        open_dialog()
+                    else:
+                        next_step()
 
-            try:
-                step = total - len(subjects)  # subject was just popped, so this is 1-based
-                PhotoDialog(
-                    self, label, done,
-                    subtitle=subject if total == 1 else f"{subject}  •  photo {step} of {total}",
-                    theme={"colors": COLORS, "font": FONT},
-                    camera_index=self.db.camera_index,
-                )
-            except Exception as e:
-                self._photo_busy = False
-                self._log(f"Camera error: {e}")
+                step_no = total - len(steps)
+                subtitle = f"Step {step_no} of {total}"
+                if taken:
+                    subtitle += f"  •  photo {taken + 1}"
+                t_dlg = time.monotonic()
+                try:
+                    PhotoDialog(
+                        self, label, done,
+                        stream=self._get_camera(), subtitle=subtitle, multi=multi,
+                        tags=folder_tags(folder),
+                        theme={"colors": COLORS, "font": FONT},
+                        zoom=self.db.camera_zoom, on_zoom=self.db.save_camera_zoom,
+                    )
+                    log.info("PhotoDialog built in %.0f ms", (time.monotonic() - t_dlg) * 1000)
+                except Exception as e:
+                    self._photo_busy = False
+                    self._log(f"Camera error: {e}")
 
-        next_subject()
+            open_dialog()
 
+        log.info("Photo flow: setup took %.0f ms", (time.monotonic() - t_start) * 1000)
+        next_step()
 
     def _on_tk_error(self, exc, val, tb):
         """Any error inside a button/timer callback: log it, tell the user once a minute, keep running."""
@@ -1138,7 +1305,9 @@ class ScannerApp(ctk.CTk):
     def _student_names(self, sid):
         for s in self.db.get_students():
             if str(s.get("s_id")) == str(sid):
-                return s.get("last_name", ""), s.get("first_name", "")
+                el = s.get("el")
+                is_el = bool(el and str(el).strip() not in ("", "None", "NULL"))
+                return s.get("last_name", ""), s.get("first_name", ""), is_el
         return None
 
     def _pending_photo_count(self) -> int:
@@ -1218,9 +1387,15 @@ class ScannerApp(ctk.CTk):
             def camera():
                 if self._photo_busy:
                     return "in use right now (skipped)"
+                s = self.camera_stream
+                if s is not None:
+                    if s.state == "failed":
+                        raise RuntimeError("the camera could not be opened")
+                    if s.latest() is None:
+                        raise RuntimeError("camera still starting, try again in a moment")
+                    return "streaming"
                 if not test_camera(self.db.camera_index):
                     raise RuntimeError("no image from the selected camera")
-
             check("Google Drive", drive)
             check("Camera", camera)
 
@@ -1231,6 +1406,7 @@ class ScannerApp(ctk.CTk):
         if self._photo_busy:
             messagebox.showinfo("Choose Camera", "Finish the current photo first.")
             return
+        self._release_camera()
         from photo_capture import CameraPicker
 
         def picked(index):
@@ -1238,6 +1414,20 @@ class ScannerApp(ctk.CTk):
             self._log(f"Camera set to Camera {index + 1}")
 
         CameraPicker(self, self.db.camera_index, picked)
+
+    def _open_camera_lab(self):
+        if self._photo_busy:
+            messagebox.showinfo("Camera Test", "Finish the current photo first.")
+            return
+        self._release_camera()
+        from photo_capture import CameraLab
+
+        def apply(w, h, fps):
+            self.db.save_camera_settings(w, h, fps)
+            self._log(f"Camera set to {w}×{h} at {fps} fps")
+
+        CameraLab(self, self.db.camera_index,
+                  (self.db.camera_width, self.db.camera_height), self.db.camera_fps, apply)
 
     def _configure_stale_days(self):
         from photo_capture import StaleDaysDialog
@@ -1249,6 +1439,42 @@ class ScannerApp(ctk.CTk):
             self._log(f"Photo alerts set: amber after {warn} days, red after {bad} days")
 
         StaleDaysDialog(self, self.db.stale_warn_days, self.db.stale_bad_days, saved)
+
+    def _tidy_photo_folders(self):
+        if self._merging:
+            messagebox.showinfo("Tidy Photo Folders", "Already running.")
+            return
+        if self._photo_busy:
+            messagebox.showinfo("Tidy Photo Folders", "Finish the current photo first.")
+            return
+        if not self._ensure_photo_backend():
+            return
+        if not messagebox.askyesno(
+            "Tidy Photo Folders",
+            "This moves every student's photos out of their Math / Reading folders and into the "
+            "student's main folder, then removes the empty folders (they go to the Drive trash).\n\n"
+            "File names keep their date and gain the old folder name at the end.\n"
+            "EL Students are also sorted into their respective folders.\n"
+            "It can take several minutes. You can keep using the app, and it is safe to close and "
+            "run again.\n\nStart?"):
+            return
+        self._merging = True
+        self._log("🗂 Tidying and migrating photo folders...")
+        store = self.photo_worker.store
+        # detects the current students and which students are in EL
+        visible_students= self._visible_photo_students()
+        el_status_map = {sid: info[4] for sid, info in visible_students.items()}
+        def work():
+            try:
+                stats = store.merge_subject_folders(
+                    is_el_check=lambda sid: el_status_map.get(str(sid), False),
+                    progress=lambda t: self.scan_queue.put(("merge_progress", "", t)))
+                self.scan_queue.put(("merge_done", "", stats))
+            except Exception as e:
+                log.exception("Tidy photo folders failed")
+                self.scan_queue.put(("merge_failed", "", str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _disconnect_google(self):
         if self._photo_busy:
@@ -1269,6 +1495,7 @@ class ScannerApp(ctk.CTk):
         self.config(cursor="watch")
         self.update_idletasks()
         try:
+            self._release_camera()
             self._finish_photo_uploads()            # let queued uploads finish first
             if self.photo_worker is not None:
                 self.photo_worker.stop()
@@ -1660,6 +1887,7 @@ class ScannerApp(ctk.CTk):
         with open(bat_path, "w") as f:
             f.write(bat)
         subprocess.Popen([bat_path], shell=True, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        self._release_camera()
         self.stop_event.set()
         self.probe_stop_event.set()
         self.db.stop()
@@ -1683,6 +1911,22 @@ class ScannerApp(ctk.CTk):
         except Exception:
             pass  # fail silently if audio drivers are locked down
 
+    def _get_camera(self):
+        from photo_capture import CameraStream
+        s = self.camera_stream
+        want = (self.db.camera_width, self.db.camera_height, self.db.camera_fps)
+        if s is None or not s.ok or s.index != self.db.camera_index or s.want != want:
+            self._release_camera()
+            s = self.camera_stream = CameraStream(self.db.camera_index, *want)
+        return s
+
+    def _release_camera(self):
+        s = getattr(self, "camera_stream", None)
+        if s:
+            s.close()
+            self.camera_stream = None
+
+
     def _cancel_scanner_loops(self):
         for job in (self._poll_job, self._flush_job):
             if job is not None:
@@ -1704,6 +1948,7 @@ class ScannerApp(ctk.CTk):
             widget.destroy()
     def _on_close(self):
         self._finish_photo_uploads()
+        self._release_camera()
         self.stop_event.set()
         self.probe_stop_event.set()
         self.db.stop()  # stop the token-refresh background thread too
