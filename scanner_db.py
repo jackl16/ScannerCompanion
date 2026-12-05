@@ -18,7 +18,10 @@ from datetime import datetime, date
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import re
+import logging
+log = logging.getLogger("scanner")
 
+JWT_ERROR_MARKERS = ("jwt expired", "pgrst303", "pgrst301")
 
 
 from supabase import create_client, Client
@@ -42,7 +45,7 @@ LOCAL_TZ = ZoneInfo("America/Edmonton")  # match the Streamlit app's timezone
 
 TOKEN_REFRESH_INTERVAL_SECONDS = 30 * 60  # refresh well before Supabase's ~1hr token expiry
 
-STAFF_CODE_PATTERN = re.compile(r"^S\d{5}$")
+STAFF_CODE_PATTERN = re.compile(r"^S\d+$")
 PHOTO_HIDDEN_STATUSES = {"withdrawn", "inactive"}
 
 DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Sat"]
@@ -153,6 +156,7 @@ class ScannerDB:
 
         self._stop_event = threading.Event()
         self._pending_lock = threading.Lock()  # guards pending_scans.json read/write
+        self._refresh_lock = threading.Lock()  # only one token renewal at a time
 
         # No auto sign-in here anymore -- the app calls sign_in(email, password)
         # or try_remembered_login() explicitly after showing/skipping the login screen.
@@ -249,6 +253,25 @@ class ScannerDB:
         msg = str(e).lower()
         return any(marker in msg for marker in NETWORK_ERROR_MARKERS)
 
+    @staticmethod
+    def _is_jwt_error(e: Exception) -> bool:
+        msg = str(e).lower()
+        return any(marker in msg for marker in JWT_ERROR_MARKERS)
+
+    def _with_token_retry(self, fn, *args):
+        """Runs a scan handler; if the login token had expired, renews it and tries once more."""
+        try:
+            return fn(*args)
+        except Exception as e:
+            if not self._is_jwt_error(e):
+                raise
+            self._refresh_now()
+            return fn(*args)
+
+    def _refresh_now(self):
+        with self._refresh_lock:
+            self.client.auth.refresh_session()
+
     def _on_auth_event(self, event, session):
         """Runs every time Supabase issues a new session (login or a
         background refresh). Keeps the saved refresh token current so
@@ -283,6 +306,19 @@ class ScannerDB:
             return False
 
         self.center_id = center_resp.data[0]["center_id"]
+        # staff logins can't clock anyone in or out, so they aren't allowed to use the scanner at all
+        try:
+            if self.client.rpc("caller_is_staff_login").execute().data is True:
+                self.last_auth_error = ("Staff logins can't use Scanner Companion. "
+                                        "Sign in with the center account or a manager login.")
+                try:
+                    self.client.auth.sign_out({"scope": "local"})
+                except Exception:
+                    pass
+                self.center_id = None
+                return False
+        except Exception:
+            pass   # can't tell (function missing or offline): don't lock anyone out; the database rules still apply
         self._start_token_refresh_thread()
         return True
 
@@ -293,12 +329,16 @@ class ScannerDB:
     def _token_refresh_loop(self):
         # Supabase access tokens expire (typically ~1hr); this keeps the
         # session alive for a full shift without needing a restart.
-        while not self._stop_event.wait(TOKEN_REFRESH_INTERVAL_SECONDS):
+        while not self._stop_event.wait(60):
             try:
-                self.client.auth.refresh_session()
+                session = self.client.auth.get_session()
+                expires_at = getattr(session, "expires_at", None) if session else None
+                if expires_at is None or expires_at - time.time() < 600:
+                    self._refresh_now()
                 self.last_refresh_ok = True
-            except Exception:
-                self.last_refresh_ok = False  # next data call will surface the real error
+            except Exception as e:
+                self.last_refresh_ok = False
+                log.warning("Token refresh failed (will retry in a minute): %s", e)
 
     def stop(self):
         self._stop_event.set()
@@ -559,8 +599,14 @@ class ScannerDB:
         return self._staff_cache
 
     def find_staff(self, staff_code: str) -> dict | None:
-        for s in self.get_staff():
-            if str(s.get("staff_code", "")).strip() == staff_code:
+        code = staff_code.strip().upper()
+        staff = self.get_staff()
+        for s in staff:
+            if str(s.get("staff_code", "")).strip().upper() == code:
+                return s
+        for s in staff:                      # S + PIN, used at scheduling centers
+            pin = str(s.get("staff_pin") or "").strip()
+            if pin and code == f"S{pin}":
                 return s
         return None
 
@@ -647,16 +693,16 @@ class ScannerDB:
                 when = self._parse_queued_at(entry.get("queued_at"))
                 try:
                     if STAFF_CODE_PATTERN.match(code):
-                        self._process_staff_scan(code, when)
+                        self._with_token_retry(self._process_staff_scan, code, when)
                     elif code.isdigit():
-                        self._process_student_scan(code, when)
+                        self._with_token_retry(self._process_student_scan, code, when)
                     # anything else was already invalid at queue time and
                     # would've been rejected before ever reaching the
                     # queue -- but drop it defensively just in case
                     remaining.pop(0)
                     flushed += 1
                 except Exception as e:
-                    if self._looks_like_network_error(e):
+                    if self._looks_like_network_error(e) or self._is_jwt_error(e):
                         break  # still offline -- leave this and the rest queued
                     remaining.pop(0)  # a real (non-network) failure -- don't retry forever
 
@@ -689,11 +735,11 @@ class ScannerDB:
 
         try:
             if STAFF_CODE_PATTERN.match(clean_scan):
-                return self._process_staff_scan(clean_scan)
+                return self._with_token_retry(self._process_staff_scan, clean_scan)
             else:
-                return self._process_student_scan(clean_scan)
+                return self._with_token_retry(self._process_student_scan, clean_scan)
         except Exception as e:
-            if self._looks_like_network_error(e):
+            if self._looks_like_network_error(e) or self._is_jwt_error(e):
                 self._queue_pending_scan(clean_scan)
                 return "queued", f"⏳ Offline -- saved scan '{clean_scan}' to retry automatically"
             raise  # a genuine bug/data issue -- let the caller's generic handler surface it
