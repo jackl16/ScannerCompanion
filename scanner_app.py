@@ -361,6 +361,8 @@ class ScannerApp(ctk.CTk):
             self._show_scanner_screen()
         else:
             self._show_login_screen()
+            if self.db.saved_login_retryable:
+                self.after(500, self._retry_saved_login)
 
         self.after(2000, lambda: self.check_for_updates(silent=True))
         self.after(250, self._load_custom_icon)
@@ -523,7 +525,46 @@ class ScannerApp(ctk.CTk):
     #     return header
 
     # --- LOGIN SCREEN ---------------------------------------------------
+    def _retry_saved_login(self, attempt=1, max_attempts=15):
+        """The wifi often isn't up yet when the computer starts. Keep trying the saved login in
+        the background for a while instead of making someone type the password."""
+        if not self._widget_alive("_login_error_label"):
+            return                          # they typed the password or moved on
+        if attempt > max_attempts:
+            self._login_error_label.configure(
+                text="Couldn't reach the server. Check the internet connection, then log in.",
+                text_color=COLORS["error"])
+            return
+        self._login_error_label.configure(
+            text=f"Couldn't reach the server yet. Retrying... ({attempt}/{max_attempts})",
+            text_color=COLORS["warning"])
+        result = queue.Queue()
 
+        def work():
+            try:
+                result.put(self.db.try_remembered_login())
+            except Exception:
+                result.put(False)
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def check():
+            if not self._widget_alive("_login_error_label"):
+                return
+            try:
+                ok = result.get_nowait()
+            except queue.Empty:
+                self.after(500, check)
+                return
+            if ok:
+                self._show_scanner_screen()
+            elif self.db.saved_login_retryable:
+                self.after(6000, lambda: self._retry_saved_login(attempt + 1, max_attempts))
+            else:
+                self._login_error_label.configure(text="", text_color=COLORS["error"])
+
+        check()
+        
     def _show_login_screen(self):
         self._clear_window()
         self._clear_menu_bar()
@@ -566,6 +607,7 @@ class ScannerApp(ctk.CTk):
         error_label = ctk.CTkLabel(form, text="", font=font(12), anchor="w", justify="left",
                                    wraplength=300, text_color=COLORS["error"])
         error_label.pack(fill="x")
+        self._login_error_label = error_label        
 
         def try_login(event=None):
             self.db._remember = remember_var.get()  # must be set BEFORE sign_in
@@ -1954,10 +1996,45 @@ class ScannerApp(ctk.CTk):
         self.db.stop()  # stop the token-refresh background thread too
         self.destroy()
 
+def acquire_single_instance():
+    """Returns something truthy if this is the only copy running, or None if another copy is already open."""
+    if sys.platform == "win32":
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+        handle = kernel32.CreateMutexW(None, False, "Local\\ScannerCompanionSingleInstance")
+        if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS: another copy holds it
+            return None
+        return handle or True
+    import fcntl                                  # macOS / Linux
+    lock_file = open(BASE_DIR / "scanner.lock", "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return lock_file
+
+
+def show_already_running_notice():
+    import tkinter as _tk
+    from tkinter import messagebox as _mb
+    root = _tk.Tk()
+    root.withdraw()
+    _mb.showwarning(
+        "ScannerCompanion",
+        "ScannerCompanion is already open.\n\n"
+        "Please close the other instance of ScannerCompanion before trying to open another one.")
+    root.destroy()
 
 if __name__ == "__main__":
     setup_logging()
     log.info("Scanner Companion %s starting", CURRENT_VERSION)
+    instance_lock = acquire_single_instance()   # keep this variable alive for as long as the app runs
+    if instance_lock is None:
+        log.info("Another copy is already running; exiting")
+        show_already_running_notice()
+        sys.exit(0)
     try:
         app = ScannerApp()
         app.mainloop()

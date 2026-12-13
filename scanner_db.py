@@ -153,6 +153,7 @@ class ScannerDB:
         self._last_scan_time = 0
         self.last_refresh_ok = True
         self.last_auth_error = None
+        self.saved_login_retryable = False   # a saved login exists, but the server couldn't be reached        
 
         self._stop_event = threading.Event()
         self._pending_lock = threading.Lock()  # guards pending_scans.json read/write
@@ -195,6 +196,7 @@ class ScannerDB:
         exception at all was wiping the file, even ones that had nothing
         to do with the token itself.
         """
+        self.saved_login_retryable = False        
         try:
             raw = keyring.get_password(KR_SERVICE, KR_SESSION)
         except Exception:
@@ -218,6 +220,7 @@ class ScannerDB:
                 # probably offline or Supabase is briefly unreachable --
                 # leave the remembered session alone and just fall back to
                 # the login screen this launch; it'll work next time
+                self.saved_login_retryable = True
                 self.last_auth_error = (
                     "Couldn't reach the server to restore your saved login "
                     "(check your internet connection)."
@@ -236,6 +239,8 @@ class ScannerDB:
             # don't delete the saved login over a network blip
             if not self._looks_like_network_error(e):
                 self.forget_remembered_session()
+            else:
+                self.saved_login_retryable = True
             self.last_auth_error = "Couldn't reach the server. Try again."
             return False
 
