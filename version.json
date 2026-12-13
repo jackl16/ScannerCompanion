@@ -1,6 +1,6 @@
 {
-  "version": "1.1.0",
-  "url": "https://github.com/jackl16/ScannerCompanion/releases/download/v1.1.0/ScannerCompanion.exe",
-  "changelog": "Massive UI overhaul, added custom styling\nPhoto Capture:\n- See each student's last photo date and days since\n- Sort by name, longest since last photo, or most recent\n- Students never photographed now show in the list\n- Amber/red highlighting for overdue photos (Settings > Photo Alert Days)\n- Filter box, Compare with previous photo, Open in Drive\n- Inactive students are hidden\n\nUpdates now show a progress bar.\nFixes: zoom label cut off, Recent Scans squashed.\n\nIf the app closes after this update, just reopen it.",
-  "signature":"142d5e4b6927c145a3fd292ef644af2a67d0779e0ea6d8612252c8e1b4776ba236c09e29819e292c809d9dfb914bbb6ec1a899291417ca6ae71b13f1266efe0e"
+  "version": "1.1.1",
+  "url": "https://github.com/jackl16/ScannerCompanion/releases/download/v1.1.1/ScannerCompanion.exe",
+  "changelog": "Login retries bugfix, single instance of app open, prep for staff barcode scanning",
+  "signature":"f353e757c7bc66c0a263a2e9aa1d2cba05db4b748ba9d406e4257707f421d72514e5ec1c2af5ee9f8578872811958cfae75a9b4563e3821e78f83b7e07471502"
 }
